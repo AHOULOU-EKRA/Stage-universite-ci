@@ -247,7 +247,7 @@
 
       adminToken = data.token;
       sessionStorage.setItem('stageci_admin_token', adminToken);
-      document.getElementById('admin-password').value = '';
+      document.getElementById('admin-password').value = '1234';
       updateAdminUIState();
       renderAdminOffers();
       await loadApplications();
