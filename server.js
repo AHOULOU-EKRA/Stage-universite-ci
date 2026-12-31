@@ -1,16 +1,27 @@
 const crypto = require('crypto');
-const express = require('express');
-const fs = require('fs');
 const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
+const express = require('express');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'StageCI2026!';
+const ADMIN_PASSWORD =
+  process.env.ADMIN_PASSWORD || process.env['ADMIN-PASSWORD'] || 'StageCI2026!';
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'cvs';
+
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  console.error('Variables SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY obligatoires.');
+  process.exit(1);
+}
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+  auth: { persistSession: false, autoRefreshToken: false }
+});
 
 const MAX_CV_BYTES = 2 * 1024 * 1024; // 2 Mo maximum pour un CV PDF
-const uploadsDir = path.join(__dirname, 'uploads', 'cvs');
-fs.mkdirSync(uploadsDir, { recursive: true });
 
 // Sessions admin en mémoire (durée : 12 heures)
 const activeAdminTokens = new Map();
@@ -66,43 +77,6 @@ app.use('/api', (req, res, next) => {
 app.use(express.json({ limit: '3.5mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Base de données persistante SQLite
-const dbPath = path.join(__dirname, 'database.sqlite');
-const db = new sqlite3.Database(dbPath, (err) => {
-  if (err) {
-    console.error('Erreur de connexion à SQLite :', err.message);
-    process.exit(1);
-  }
-  console.log('Base de données SQLite connectée :', dbPath);
-});
-
-function runQuery(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) reject(err);
-      else resolve({ id: this.lastID, changes: this.changes });
-    });
-  });
-}
-
-function getAll(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows);
-    });
-  });
-}
-
-function getOne(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) reject(err);
-      else resolve(row);
-    });
-  });
-}
-
 function cleanText(value, maxLength = 500) {
   if (typeof value !== 'string') return '';
   return value.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLength);
@@ -144,7 +118,6 @@ function parseAndValidatePdfCv(cvData) {
     return { buffer: null, originalName: null, error: 'Le CV PDF doit faire au maximum 2 Mo.' };
   }
 
-  // Vérification de la signature magique PDF (%PDF-)
   const header = buffer.subarray(0, 5).toString('ascii');
   if (header !== '%PDF-') {
     return { buffer: null, originalName: null, error: 'Le fichier n’est pas un document PDF valide.' };
@@ -174,66 +147,22 @@ function requireAdminAuth(req, res, next) {
   next();
 }
 
-async function initDatabase() {
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS offers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      company TEXT NOT NULL,
-      location TEXT NOT NULL,
-      filiere TEXT NOT NULL,
-      niveau TEXT NOT NULL,
-      type TEXT NOT NULL,
-      description TEXT,
-      convention_accepted INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
-    )
-  `);
-
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS applications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      offer_id INTEGER NOT NULL,
-      student_name TEXT NOT NULL,
-      university TEXT,
-      filiere TEXT,
-      niveau TEXT,
-      need_convention INTEGER NOT NULL DEFAULT 1,
-      cv_stored_name TEXT,
-      cv_original_name TEXT,
-      submitted_at TEXT NOT NULL,
-      FOREIGN KEY (offer_id) REFERENCES offers(id) ON DELETE CASCADE
-    )
-  `);
-
-  // Migration douce si la table existait déjà sans les colonnes CV
-  const cols = await getAll('PRAGMA table_info(applications)');
-  const colNames = new Set(cols.map((c) => c.name));
-  if (!colNames.has('cv_stored_name')) {
-    await runQuery('ALTER TABLE applications ADD COLUMN cv_stored_name TEXT');
-  }
-  if (!colNames.has('cv_original_name')) {
-    await runQuery('ALTER TABLE applications ADD COLUMN cv_original_name TEXT');
-  }
-
-  const existing = await getOne('SELECT COUNT(*) AS count FROM offers');
-  if (existing && existing.count === 0) {
-    await runQuery(
-      `INSERT INTO offers (title, company, location, filiere, niveau, type, description, convention_accepted, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        'Stagiaire Technicien Électronique & Automatisme',
-        'Entreprise Industrielle Partenaire',
-        'Abidjan',
-        'Sciences & Technologies',
-        'L2 / L3',
-        'Stage académique',
-        'Appui à la maintenance, aux essais et à la documentation technique.',
-        1,
-        new Date().toISOString()
-      ]
-    );
-  }
+function formatOffer(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    company: row.company,
+    location: row.location || '',
+    filiere: row.domain || 'Toutes filières',
+    domain: row.domain || 'Toutes filières',
+    niveau: row.level || 'Licence / Master',
+    level: row.level || 'Licence / Master',
+    type: row.type || 'Stage académique',
+    description: row.description || '',
+    convention_accepted: true,
+    conventionAccepted: true,
+    created_at: row.created_at
+  };
 }
 
 // 0. Authentification Administrateur
@@ -256,10 +185,13 @@ app.post('/api/admin/login', (req, res) => {
 
   const expectedBuf = Buffer.from(ADMIN_PASSWORD, 'utf8');
   const providedBuf = Buffer.from(password, 'utf8');
-  const isValid = expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+  const isValid =
+    expectedBuf.length === providedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, providedBuf);
 
   if (!isValid) {
-    const nextCount = attempt && (!attempt.lockedUntil || now > attempt.lockedUntil) ? attempt.count + 1 : 1;
+    const nextCount =
+      attempt && (!attempt.lockedUntil || now > attempt.lockedUntil) ? attempt.count + 1 : 1;
     const lockedUntil = nextCount >= MAX_FAILED_ATTEMPTS ? now + LOCK_DURATION_MS : 0;
     loginAttempts.set(ip, { count: nextCount, lockedUntil });
 
@@ -295,10 +227,15 @@ app.post('/api/admin/logout', (req, res) => {
 // 1. Offres (public)
 app.get('/api/offers', async (req, res) => {
   try {
-    const rows = await getAll('SELECT * FROM offers ORDER BY id DESC');
-    res.json(rows.map((r) => ({ ...r, conventionAccepted: Boolean(r.convention_accepted) })));
+    const { data, error } = await supabase
+      .from('offers')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+    res.json((data || []).map(formatOffer));
   } catch (err) {
-    console.error(err);
+    console.error('Erreur GET /api/offers:', err);
     res.status(500).json({ error: 'Erreur serveur lors de la lecture des offres.' });
   }
 });
@@ -309,26 +246,25 @@ app.post('/api/offers', requireAdminAuth, async (req, res) => {
     const title = cleanText(req.body?.title, 150);
     const company = cleanText(req.body?.company, 150);
     const location = cleanText(req.body?.location, 120);
-    const filiere = cleanText(req.body?.filiere, 100) || 'Toutes filières';
-    const niveau = cleanText(req.body?.niveau, 80) || 'Licence / Master';
+    const domain = cleanText(req.body?.filiere || req.body?.domain, 100) || 'Toutes filières';
+    const level = cleanText(req.body?.niveau || req.body?.level, 80) || 'Licence / Master';
     const type = cleanText(req.body?.type, 80) || 'Stage académique';
     const description = cleanText(req.body?.description, 2000);
-    const conventionAccepted = Boolean(req.body?.conventionAccepted);
 
     if (!title || !company || !location) {
       return res.status(400).json({ error: 'Titre, entreprise et lieu sont obligatoires.' });
     }
 
-    const result = await runQuery(
-      `INSERT INTO offers (title, company, location, filiere, niveau, type, description, convention_accepted, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [title, company, location, filiere, niveau, type, description, conventionAccepted ? 1 : 0, new Date().toISOString()]
-    );
+    const { data, error } = await supabase
+      .from('offers')
+      .insert([{ title, company, location, domain, level, type, description }])
+      .select('*')
+      .single();
 
-    const created = await getOne('SELECT * FROM offers WHERE id = ?', [result.id]);
-    res.status(201).json({ ...created, conventionAccepted: Boolean(created.convention_accepted) });
+    if (error) throw error;
+    res.status(201).json(formatOffer(data));
   } catch (err) {
-    console.error(err);
+    console.error('Erreur POST /api/offers:', err);
     res.status(500).json({ error: "Erreur lors de l'ajout de l'offre." });
   }
 });
@@ -336,37 +272,50 @@ app.post('/api/offers', requireAdminAuth, async (req, res) => {
 // 3. Supprimer une offre (Admin)
 app.delete('/api/offers/:id', requireAdminAuth, async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = cleanText(req.params.id, 64);
+    if (!id) {
       return res.status(400).json({ error: 'Identifiant d’offre invalide.' });
     }
-    const result = await runQuery('DELETE FROM offers WHERE id = ?', [id]);
-    if (result.changes === 0) {
+
+    const { data, error } = await supabase
+      .from('offers')
+      .delete()
+      .eq('id', id)
+      .select('id');
+
+    if (error) throw error;
+    if (!data || data.length === 0) {
       return res.status(404).json({ error: 'Offre introuvable.' });
     }
     res.json({ message: 'Offre supprimée.' });
   } catch (err) {
-    console.error(err);
+    console.error('Erreur DELETE /api/offers:', err);
     res.status(500).json({ error: 'Erreur lors de la suppression.' });
   }
 });
 
 // 4. Soumettre une candidature avec CV PDF optionnel sécurisé
 app.post('/api/applications', async (req, res) => {
-  let storedFilePath = null;
+  let uploadedStoragePath = null;
   try {
-    const offerId = Number(req.body?.offerId);
+    const offerId = cleanText(req.body?.offerId, 64) || null;
     const studentName = cleanText(req.body?.studentName, 150);
     const university = cleanText(req.body?.university, 150) || 'Université publique';
-    const filiere = cleanText(req.body?.filiere, 100);
-    const niveau = cleanText(req.body?.niveau, 60);
+    const domain = cleanText(req.body?.filiere || req.body?.domain, 100);
+    const level = cleanText(req.body?.niveau || req.body?.level, 60);
     const needConvention = Boolean(req.body?.needConvention);
 
-    if (!Number.isInteger(offerId) || offerId <= 0 || !studentName) {
+    if (!offerId || !studentName) {
       return res.status(400).json({ error: "L'offre et le nom de l'étudiant sont obligatoires." });
     }
 
-    const offer = await getOne('SELECT id FROM offers WHERE id = ?', [offerId]);
+    const { data: offer, error: offerError } = await supabase
+      .from('offers')
+      .select('id')
+      .eq('id', offerId)
+      .maybeSingle();
+
+    if (offerError) throw offerError;
     if (!offer) {
       return res.status(404).json({ error: "L'offre sélectionnée n'existe plus." });
     }
@@ -376,36 +325,53 @@ app.post('/api/applications', async (req, res) => {
       return res.status(400).json({ error });
     }
 
-    let cvStoredName = null;
-    let cvOriginalName = null;
-
+    let cvPath = null;
     if (buffer) {
-      cvStoredName = `${crypto.randomBytes(16).toString('hex')}.pdf`;
-      cvOriginalName = originalName;
-      storedFilePath = path.join(uploadsDir, cvStoredName);
-      await fs.promises.writeFile(storedFilePath, buffer, { mode: 0o600 });
+      const storageName = `${offerId}/${Date.now()}-${crypto.randomBytes(12).toString('hex')}-${originalName}`;
+      const { error: uploadError } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .upload(storageName, buffer, {
+          contentType: 'application/pdf',
+          upsert: false
+        });
+
+      if (uploadError) throw uploadError;
+      uploadedStoragePath = storageName;
+      cvPath = storageName;
     }
 
-    const result = await runQuery(
-      `INSERT INTO applications (offer_id, student_name, university, filiere, niveau, need_convention, cv_stored_name, cv_original_name, submitted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [offerId, studentName, university, filiere, niveau, needConvention ? 1 : 0, cvStoredName, cvOriginalName, new Date().toISOString()]
-    );
+    const { data: created, error: insertError } = await supabase
+      .from('applications')
+      .insert([
+        {
+          offer_id: offerId,
+          student_name: studentName,
+          university,
+          domain,
+          level,
+          cv_path: cvPath || ''
+        }
+      ])
+      .select('*')
+      .single();
 
-    const created = await getOne('SELECT * FROM applications WHERE id = ?', [result.id]);
+    if (insertError) throw insertError;
+
     res.status(201).json({
       message: 'Candidature enregistrée.',
       application: {
         ...created,
-        needConvention: Boolean(created.need_convention),
-        hasCv: Boolean(created.cv_stored_name)
+        filiere: created.domain,
+        niveau: created.level,
+        needConvention,
+        hasCv: Boolean(created.cv_path)
       }
     });
   } catch (err) {
-    if (storedFilePath && fs.existsSync(storedFilePath)) {
-      fs.unlink(storedFilePath, () => {});
+    if (uploadedStoragePath) {
+      await supabase.storage.from(SUPABASE_BUCKET).remove([uploadedStoragePath]).catch(() => {});
     }
-    console.error(err);
+    console.error('Erreur POST /api/applications:', err);
     res.status(500).json({ error: "Erreur lors de l'enregistrement de la candidature." });
   }
 });
@@ -413,55 +379,69 @@ app.post('/api/applications', async (req, res) => {
 // 5. Consulter toutes les candidatures (Admin)
 app.get('/api/applications', requireAdminAuth, async (req, res) => {
   try {
-    const rows = await getAll(`
-      SELECT a.id, a.offer_id, a.student_name, a.university, a.filiere, a.niveau,
-             a.need_convention, a.cv_original_name, a.submitted_at,
-             o.title AS offer_title, o.company AS offer_company
-      FROM applications a
-      LEFT JOIN offers o ON a.offer_id = o.id
-      ORDER BY a.id DESC
-    `);
+    const { data: apps, error } = await supabase
+      .from('applications')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const { data: offers } = await supabase.from('offers').select('id, title, company');
+    const offerMap = new Map((offers || []).map((o) => [o.id, o]));
 
     res.json(
-      rows.map((r) => ({
-        ...r,
-        needConvention: Boolean(r.need_convention),
-        hasCv: Boolean(r.cv_original_name)
-      }))
+      (apps || []).map((a) => {
+        const offer = offerMap.get(a.offer_id);
+        return {
+          ...a,
+          filiere: a.domain,
+          niveau: a.level,
+          offer_title: offer?.title || 'Offre supprimée',
+          offer_company: offer?.company || '',
+          cv_original_name: a.cv_path ? path.basename(a.cv_path) : null,
+          hasCv: Boolean(a.cv_path)
+        };
+      })
     );
   } catch (err) {
-    console.error(err);
+    console.error('Erreur GET /api/applications:', err);
     res.status(500).json({ error: 'Erreur lors de la lecture des candidatures.' });
   }
 });
 
-// 6. Télécharger le CV d'une candidature (Admin uniquement)
+// 6. Télécharger le CV d'une candidature via lien signé temporaire (Admin uniquement)
 app.get('/api/applications/:id/cv', requireAdminAuth, async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = cleanText(req.params.id, 64);
+    if (!id) {
       return res.status(400).json({ error: 'Identifiant de candidature invalide.' });
     }
 
-    const appRow = await getOne('SELECT cv_stored_name, cv_original_name FROM applications WHERE id = ?', [id]);
-    if (!appRow || !appRow.cv_stored_name) {
+    const { data: appRow, error } = await supabase
+      .from('applications')
+      .select('cv_path')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!appRow || !appRow.cv_path) {
       return res.status(404).json({ error: 'Aucun CV joint à cette candidature.' });
     }
 
-    const safeStoredName = path.basename(appRow.cv_stored_name);
-    const fullPath = path.resolve(uploadsDir, safeStoredName);
-    if (!fullPath.startsWith(path.resolve(uploadsDir) + path.sep) || !fs.existsSync(fullPath)) {
-      return res.status(404).json({ error: 'Fichier CV introuvable sur le disque.' });
+    const { data: signed, error: signError } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .createSignedUrl(appRow.cv_path, 120, {
+        download: sanitizeDownloadFilename(path.basename(appRow.cv_path))
+      });
+
+    if (signError || !signed?.signedUrl) {
+      return res.status(404).json({ error: 'Fichier CV introuvable dans le stockage.' });
     }
 
-    const downloadName = sanitizeDownloadFilename(appRow.cv_original_name || `cv_${id}.pdf`);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-    return res.sendFile(fullPath);
+    return res.json({ url: signed.signedUrl, expiresInSeconds: 120 });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Erreur lors du téléchargement du CV.' });
+    console.error('Erreur GET /api/applications/:id/cv:', err);
+    res.status(500).json({ error: 'Erreur lors de la génération du lien de téléchargement.' });
   }
 });
 
@@ -473,14 +453,6 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Erreur interne du serveur.' });
 });
 
-initDatabase()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Application démarrée sur http://localhost:${PORT}`);
-      console.log(`Mot de passe Admin actuel : ${ADMIN_PASSWORD}`);
-    });
-  })
-  .catch((err) => {
-    console.error("Échec de l'initialisation de la base :", err);
-    process.exit(1);
-  });
+app.listen(PORT, () => {
+  console.log(`Application démarrée sur http://localhost:${PORT}`);
+});
