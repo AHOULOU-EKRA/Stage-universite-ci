@@ -180,7 +180,7 @@
     </div>
   </section>
 
-  <script>
+<script>
     const MAX_CV_BYTES = 2 * 1024 * 1024;
     let offers = [];
     let adminToken = sessionStorage.getItem('stageci_admin_token') || '';
@@ -278,7 +278,7 @@
     function populateOfferSelect() {
       const select = document.getElementById('apply-offer-id');
       select.innerHTML = offers
-        .map(o => `<option value="${Number(o.id)}">${escapeHtml(o.title)} — ${escapeHtml(o.company)}</option>`)
+        .map(o => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.title)} — ${escapeHtml(o.company)}</option>`)
         .join('');
     }
 
@@ -333,7 +333,7 @@
             <p class="font-semibold">${escapeHtml(o.title)}</p>
             <p class="text-xs text-slate-500">${escapeHtml(o.company)} • ${escapeHtml(o.location)} • ${escapeHtml(o.type)}</p>
           </div>
-          <button onclick="deleteOffer(${Number(o.id)})" class="text-xs bg-rose-50 text-rose-700 hover:bg-rose-100 px-3 py-1.5 rounded font-medium">
+          <button onclick="deleteOffer('${escapeHtml(o.id)}')" class="text-xs bg-rose-50 text-rose-700 hover:bg-rose-100 px-3 py-1.5 rounded font-medium">
             Supprimer
           </button>
         </div>
@@ -374,7 +374,7 @@
     }
 
     async function deleteOffer(id) {
-      const res = await fetch(`/api/offers/${Number(id)}`, {
+      const res = await fetch(`/api/offers/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: getAdminHeaders()
       });
@@ -452,7 +452,7 @@
     }
 
     async function downloadCv(applicationId, fallbackName) {
-      const res = await fetch(`/api/applications/${Number(applicationId)}/cv`, {
+      const res = await fetch(`/api/applications/${encodeURIComponent(applicationId)}/cv`, {
         headers: getAdminHeaders()
       });
 
@@ -462,21 +462,20 @@
         return;
       }
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        alert(errData.error || 'Téléchargement du CV impossible.');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        alert(data.error || 'Téléchargement du CV impossible.');
         return;
       }
 
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url;
+      a.href = data.url;
       a.download = fallbackName || `cv_${applicationId}.pdf`;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
     }
 
     async function loadApplications() {
@@ -511,7 +510,7 @@
           </div>
           ${a.hasCv ? `
             <button
-              onclick="downloadCv(${Number(a.id)}, '${escapeHtml(a.cv_original_name || 'cv.pdf')}')"
+              onclick="downloadCv('${escapeHtml(a.id)}', '${escapeHtml(a.cv_original_name || 'cv.pdf')}')"
               class="text-xs bg-indigo-50 text-indigo-700 hover:bg-indigo-100 px-3 py-1.5 rounded font-medium">
               Télécharger le CV (${escapeHtml(a.cv_original_name || 'PDF')})
             </button>
